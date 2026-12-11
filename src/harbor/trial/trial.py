@@ -6,7 +6,7 @@ import logging
 import math
 import traceback
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Sequence
 from datetime import datetime, timezone
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
@@ -259,6 +259,9 @@ class Trial(ABC):
     def _now() -> datetime:
         return datetime.now(timezone.utc)
 
+    def _network_agents(self) -> Iterable[BaseAgent | None]:
+        return (self.agent, self.user_agent)
+
     def _network_plan(
         self,
         step_cfg: StepConfig | None = None,
@@ -312,7 +315,7 @@ class Trial(ABC):
             return plan
 
         hosts = []
-        for agent in (self.agent, self.user_agent):
+        for agent in self._network_agents():
             # Host-side inference does not need sandbox egress permissions.
             if not isinstance(agent, BaseInstalledAgent):
                 continue

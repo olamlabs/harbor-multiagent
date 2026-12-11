@@ -143,6 +143,17 @@ The container's image, environment variables, volumes and networks come from Com
 
 Harbor creates `/logs/agent` in each agent's container. The harness writes its logs there, and Harbor copies them out after the run.
 
+### Network policy
+
+Seat tasks on Sail can use Harbor's [network policies](/docs/tasks/network-policies).
+The policy is shared by the whole Compose project, not set per seat. For example,
+set `network_mode = "allowlist"` in `[agent]` to restrict public egress while
+agents are running without restricting package installation during setup. Harbor
+adds detected inference endpoints for every filled seat, and services on the
+Compose network can still communicate. Set `allowed_hosts` in `[agent]` for
+other external services the project needs during play. Other seat providers
+support only `public`.
+
 ### Sharing an agent's files with the verifier
 
 The verifier runs in `main`. To let it read files from an agent's container, share a named volume:

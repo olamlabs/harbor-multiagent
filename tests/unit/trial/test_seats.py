@@ -25,9 +25,12 @@ from harbor.agents.installed.base import (
 )
 from harbor.agents.installed.codex import Codex
 from harbor.environments.base import BaseEnvironment, ExecResult
+from harbor.environments.capabilities import EnvironmentCapabilities
 from harbor.environments.docker.docker import DockerEnvironment
+from harbor.environments.factory import EnvironmentFactory
 from harbor.environments.seat import SeatEnvironment
 from harbor.models.agent.context import AgentContext
+from harbor.models.environment_type import EnvironmentType
 from harbor.models.job.result import JobStats
 from harbor.models.trial.config import (
     AgentConfig,
@@ -208,6 +211,79 @@ async def test_trial_create_routes_seat_tasks(tmp_path: Path):
     assert trial.seats[0].paths.agent_dir == trial.paths.trial_dir / "seats/maya/agent"
     assert trial.agent_environment.task_env_config is trial.task.config.environment
     assert "COMPOSE_PROFILES" not in trial.agent_environment.task_env_config.env
+
+
+async def test_sail_applies_one_policy_during_all_seat_runs(tmp_path, monkeypatch):
+    create = EnvironmentFactory.create_environment_from_config
+
+    def create_fake_sail(*, config, **kwargs):
+        assert config.type == EnvironmentType.SAIL
+        return create(
+            config=config.model_copy(update={"type": EnvironmentType.DOCKER}), **kwargs
+        )
+
+    monkeypatch.setattr(
+        EnvironmentFactory,
+        "create_environment_from_config",
+        staticmethod(create_fake_sail),
+    )
+    monkeypatch.setattr(
+        DockerEnvironment,
+        "capabilities",
+        property(
+            lambda _: EnvironmentCapabilities(
+                disable_internet=True,
+                network_allowlist=True,
+                network_allowlist_hostnames=True,
+                dynamic_network_policy=True,
+                docker_compose=True,
+            )
+        ),
+    )
+    trial = await _seats_trial(
+        _config(
+            _task_dir(
+                tmp_path,
+                extra='network_mode = "allowlist"\nallowed_hosts = ["inference.example"]',
+            ),
+            _participant("maya"),
+            _participant("raj"),
+            _participant("lee", hold=True),
+            environment={"type": "sail"},
+        )
+    )
+    trial.agent_environment.set_network_policy = AsyncMock(
+        side_effect=lambda policy: note(
+            "network", policy.network_mode.value, *policy.allowed_hosts
+        )
+    )
+    for seat in trial.seats:
+        seat.environment.kill_exec_processes = AsyncMock(
+            side_effect=lambda seat=seat: note("kill", seat.name)
+        )
+        seat.agent.set_web_tools_disabled = AsyncMock()
+
+    await trial.run()
+
+    restricted = index("network", "allowlist", "inference.example")
+    restored = index("network", "public")
+    assert index("setup", "lee") < restricted
+    assert restricted < index("run", "maya", "You are maya.")
+    assert index("kill", "lee") < restored < index("verify")
+    for seat in trial.seats:
+        seat.agent.set_web_tools_disabled.assert_awaited_once_with(
+            True, seat.environment
+        )
+
+    for seat in trial.seats:
+        seat.agent = MagicMock(spec=BaseInstalledAgent)
+        seat.agent.model_connection.inference_base_url = f"https://{seat.name}.test/api"
+    assert trial._network_plan().agent_phase.allowed_hosts == [
+        "inference.example",
+        "maya.test",
+        "raj.test",
+        "lee.test",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -436,7 +512,7 @@ async def test_regrade_refuses_seat_tasks(tmp_path: Path):
             ["maya", "raj", "lee"],
             {},
             "network_mode = 'no-network'",
-            "only public network_mode",
+            "restricted network_mode only on Sail",
         ),
         (
             ["maya", "raj", "lee"],
