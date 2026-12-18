@@ -6,23 +6,32 @@ requests/limits, node selectors, tolerations) when
 task_env_config.gpus > 0 or task_env_config.tpu is not None.
 """
 
+import io
 import json
 import re
 import shlex
+import socket
+import tarfile
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from kubernetes import client as k8s_client
 from kubernetes.client.rest import ApiException
-from kubernetes.stream.ws_client import ERROR_CHANNEL, WSClient
+from kubernetes.stream.ws_client import (
+    ERROR_CHANNEL,
+    STDERR_CHANNEL,
+    STDOUT_CHANNEL,
+    WSClient,
+)
 from pydantic import ValidationError
+from websocket import ABNF
 
 from harbor.environments import gke as gke_module
 from harbor.environments.gke import (
     GKE_GPU_TYPE_MAP,
     GKE_TPU_TYPE_MAP,
-    GKEExecStreamClosedError,
     GKEEnvironment,
+    GKEExecStreamClosedError,
     GKEPodNotFoundError,
     _is_pod_not_found_error,
     _sanitize_kubernetes_resource_name,
@@ -1783,3 +1792,128 @@ class TestGKEImageTag:
 
         assert await gke_env._image_exists() is True
         assert gke_env._get_image_url() in recorded[0]
+
+
+# A gzip magic header followed by every byte value: invalid UTF-8, so a text-mode
+# WSClient replaces it with U+FFFD before callers can recover the bytes.
+_BINARY_PAYLOAD = b"\x1f\x8b\x08\x00" + bytes(range(256))
+
+
+class _FakeWebSocket:
+    """Websocket feeding binary frames to the real ``WSClient.update()``."""
+
+    def __init__(self, frames: list[tuple[int, bytes]]):
+        self._reader, self._writer = socket.socketpair()
+        # Keep the socket readable so ``update()`` polls through every frame.
+        self._writer.sendall(b"x" * (len(frames) + 1))
+        self._frames = [
+            (ABNF.OPCODE_BINARY, bytes([channel]) + data) for channel, data in frames
+        ]
+        self.sock = self._reader
+        self.connected = True
+
+    def recv_data_frame(self, wait):
+        if not self._frames:
+            return ABNF.OPCODE_CLOSE, ABNF.create_frame(b"", ABNF.OPCODE_CLOSE)
+        opcode, data = self._frames.pop(0)
+        return opcode, ABNF.create_frame(data, opcode)
+
+    def close(self, **kwargs):
+        self._reader.close()
+        self._writer.close()
+
+
+def _fake_binary_stream(frames: list[tuple[int, bytes]], calls: list[dict]):
+    """Stand-in for ``kubernetes.stream.stream`` that honors ``binary=``."""
+
+    def _stream(_func, *args, **kwargs):
+        calls.append(kwargs)
+        client = WSClient.__new__(WSClient)
+        client._connected = True
+        client._channels = {}
+        client._returncode = None
+        client._all = io.BytesIO() if kwargs.get("binary") else io.StringIO()
+        client.binary = bool(kwargs.get("binary", False))
+        client.newline = b"\n" if client.binary else "\n"
+        client.sock = _FakeWebSocket(frames)
+        return client
+
+    return _stream
+
+
+def _stdout_frames(data: bytes, chunk: int = 97) -> list[tuple[int, bytes]]:
+    return [(STDOUT_CHANNEL, data[i : i + chunk]) for i in range(0, len(data), chunk)]
+
+
+def _tar_with_file(name: str, payload: bytes) -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as tar:
+        info = tarfile.TarInfo(name)
+        info.size = len(payload)
+        tar.addfile(info, io.BytesIO(payload))
+    return buffer.getvalue()
+
+
+class TestGKEBinaryTarDownloads:
+    """Tar downloads must read binary exec frames without text decoding."""
+
+    async def test_dind_tar_read_from_pod_preserves_bytes(self, gke_env, monkeypatch):
+        calls: list[dict] = []
+        monkeypatch.setattr(
+            gke_module,
+            "stream",
+            _fake_binary_stream(_stdout_frames(_BINARY_PAYLOAD), calls),
+        )
+        gke_env._core_api = MagicMock(spec=k8s_client.CoreV1Api)
+        dind = gke_module._GKEDinDCompose(gke_env)
+
+        assert await dind._tar_read_from_pod(["tar", "cf", "-", "/x"]) == (
+            _BINARY_PAYLOAD
+        )
+        assert calls[0]["binary"] is True
+
+    async def test_download_file_preserves_binary_content(
+        self, gke_env, temp_dir, monkeypatch
+    ):
+        calls: list[dict] = []
+        tar_bytes = _tar_with_file("data.bin", _BINARY_PAYLOAD)
+        monkeypatch.setattr(
+            gke_module,
+            "stream",
+            _fake_binary_stream(_stdout_frames(tar_bytes), calls),
+        )
+        gke_env._ensure_client = AsyncMock()
+        gke_env._core_api = MagicMock(spec=k8s_client.CoreV1Api)
+
+        await gke_env.download_file("data.bin", temp_dir / "out" / "data.bin")
+
+        assert (temp_dir / "out" / "data.bin").read_bytes() == _BINARY_PAYLOAD
+        assert calls[0]["binary"] is True
+
+    async def test_download_dir_preserves_binary_content(
+        self, gke_env, temp_dir, monkeypatch
+    ):
+        calls: list[dict] = []
+        tar_bytes = _tar_with_file("data.bin", _BINARY_PAYLOAD)
+        frames = _stdout_frames(tar_bytes)
+        # Non-UTF-8 stderr noise must not break the stderr handling either.
+        frames.insert(1, (STDERR_CHANNEL, b"warning \xff\xfe\n"))
+        monkeypatch.setattr(gke_module, "stream", _fake_binary_stream(frames, calls))
+        gke_env._ensure_client = AsyncMock()
+        gke_env._core_api = MagicMock(spec=k8s_client.CoreV1Api)
+
+        await gke_env.download_dir("/logs", temp_dir / "out")
+
+        assert (temp_dir / "out" / "data.bin").read_bytes() == _BINARY_PAYLOAD
+        assert calls[0]["binary"] is True
+
+    async def test_download_dir_reports_stderr_when_binary(
+        self, gke_env, temp_dir, monkeypatch
+    ):
+        frames = [(STDERR_CHANNEL, b"sh: cd: /nope: No such file or directory\n")]
+        monkeypatch.setattr(gke_module, "stream", _fake_binary_stream(frames, []))
+        gke_env._ensure_client = AsyncMock()
+        gke_env._core_api = MagicMock(spec=k8s_client.CoreV1Api)
+
+        with pytest.raises(RuntimeError, match="No such file or directory"):
+            await gke_env.download_dir("/nope", temp_dir / "out")
